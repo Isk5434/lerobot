@@ -227,26 +227,56 @@ class FlowMatchingHead(ActionHead):
 
 
 class ACTHead(ActionHead):
-    """ACT-style action head: cross-attend to cond + state, decode the whole chunk in a
-    single forward pass with an L1 regression loss (optionally a CVAE latent).
+    """ACT-style action head: learned query tokens cross-attend to [cond; state] and decode
+    the whole action chunk in a single forward pass, trained with L1 regression.
 
-    Stub: interface is fixed so this drops into Qwen3VLAModel unchanged. The body is
-    intentionally left unimplemented until we run the flow-matching baseline first
-    (project so101_qwen3vl_vla, dev diary entry 7: "flow first, ACT swappable").
+    Deterministic v1 (no CVAE latent yet — that is a planned refinement; ``use_vae`` /
+    ``latent_dim`` are accepted for forward-compat but unused). Drop-in replacement for
+    :class:`FlowMatchingHead`: same ``compute_loss`` / ``predict`` contract, and it reuses
+    the same cross-attention decoder + conditioning, so flow-vs-ACT is a clean comparison.
     """
 
-    def __init__(self, cond_dim: int, **kwargs):
+    def __init__(
+        self,
+        cond_dim: int,
+        hidden_size: int = 1024,
+        num_layers: int = 6,
+        num_heads: int = 8,
+        dim_feedforward: int = 4096,
+        dropout: float = 0.0,
+        max_action_dim: int = 32,
+        max_state_dim: int = 32,
+        chunk_size: int = 50,
+        train_state_proj: bool = True,
+        use_vae: bool = False,
+        latent_dim: int = 32,
+    ):
         super().__init__()
-        self._cfg = {"cond_dim": cond_dim, **kwargs}
+        self.max_action_dim = max_action_dim
+        self.chunk_size = chunk_size
+        self.hidden_size = hidden_size
+        self.body = _CrossAttnDecoder(
+            cond_dim, hidden_size, num_layers, num_heads, dim_feedforward, dropout,
+            max_state_dim, chunk_size, train_state_proj,
+        )
+        self.action_out_proj = nn.Linear(hidden_size, max_action_dim)
+
+    def _decode(self, cond: Tensor, cond_mask: Tensor, state: Tensor) -> Tensor:
+        memory, mem_pad = self.body.build_memory(cond, cond_mask, state)
+        # Learned query tokens come from the decoder's positional embedding (tgt starts at 0).
+        tgt = torch.zeros(
+            state.shape[0], self.chunk_size, self.hidden_size, device=memory.device, dtype=memory.dtype
+        )
+        out = self.body(tgt, memory, mem_pad)
+        return self.action_out_proj(out)
 
     def compute_loss(self, cond, cond_mask, state, actions, noise=None, time=None) -> Tensor:
-        raise NotImplementedError(
-            "ACTHead is a stub. Implement after the flow-matching baseline works "
-            "(see dev diary entry 7). The flow-vs-ACT comparison is a planned ablation."
-        )
+        a_hat = self._decode(cond, cond_mask, state)
+        return F.l1_loss(a_hat, actions, reduction="none")
 
+    @torch.no_grad()
     def predict(self, cond, cond_mask, state, noise=None, **kwargs) -> Tensor:
-        raise NotImplementedError("ACTHead is a stub; see compute_loss.")
+        return self._decode(cond, cond_mask, state)
 
 
 def make_action_head(config, cond_dim: int) -> ActionHead:
@@ -273,9 +303,12 @@ def make_action_head(config, cond_dim: int) -> ActionHead:
             hidden_size=config.head_hidden_size,
             num_layers=config.head_num_layers,
             num_heads=config.head_num_heads,
+            dim_feedforward=config.head_dim_feedforward,
+            dropout=config.head_dropout,
             max_action_dim=config.max_action_dim,
             max_state_dim=config.max_state_dim,
             chunk_size=config.chunk_size,
+            train_state_proj=config.train_state_proj,
             use_vae=config.act_use_vae,
             latent_dim=config.act_latent_dim,
         )
