@@ -52,7 +52,35 @@ class Qwen3VLBridge(nn.Module):
             self.vlm = Qwen3VLForConditionalGeneration._from_config(vlm_cfg, dtype=torch.bfloat16)
 
         self._cond_dim = self.vlm.config.text_config.hidden_size
-        if self.freeze:
+        self._use_lora = bool(getattr(config, "use_lora", False))
+
+        if self._use_lora:
+            # Freeze the base Qwen3-VL, then add trainable LoRA adapters to the targeted
+            # modules (q_proj/v_proj of the LLM decoder). Only the adapters train.
+            from peft import LoraConfig, get_peft_model
+
+            self.vlm.eval()
+            for p in self.vlm.parameters():
+                p.requires_grad = False
+            lora_cfg = LoraConfig(
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                lora_dropout=config.lora_dropout,
+                bias="none",
+                target_modules=list(config.lora_target_modules),
+            )
+            self.vlm = get_peft_model(self.vlm, lora_cfg)
+            if getattr(config, "lora_grad_checkpointing", False):
+                self.vlm.enable_input_require_grads()  # needed for grad-ckpt through frozen base
+                self.vlm.gradient_checkpointing_enable()
+            n_lora = sum(p.numel() for p in self.vlm.parameters() if p.requires_grad)
+            n_hit = len(getattr(self.vlm, "targeted_module_names", []) or [])
+            print(
+                f"[bridge] LoRA enabled: r={config.lora_r} targets={config.lora_target_modules} "
+                f"hit_modules={n_hit} trainable_lora={n_lora / 1e6:.2f}M",
+                flush=True,
+            )
+        elif self.freeze:
             self.vlm.eval()
             for p in self.vlm.parameters():
                 p.requires_grad = False
@@ -64,8 +92,8 @@ class Qwen3VLBridge(nn.Module):
     def train(self, mode: bool = True):
         """Keep a frozen backbone in eval mode even when the policy is set to train."""
         super().train(mode)
-        if self.freeze:
-            self.vlm.eval()
+        if self.freeze and not self._use_lora:
+            self.vlm.eval()  # a fully-frozen backbone stays in eval; LoRA follows train/eval
         return self
 
     def _build_inputs(self, images: list[Tensor], tasks: list[str]):
@@ -100,9 +128,11 @@ class Qwen3VLBridge(nn.Module):
         device = next(self.vlm.parameters()).device
         inputs = self._build_inputs(images, tasks).to(device)
 
-        ctx = torch.no_grad() if self.freeze else contextlib.nullcontext()
+        # Run with grad when LoRA is active (so adapters get gradients) or when not frozen.
+        run_grad = self._use_lora or (not self.freeze)
+        ctx = contextlib.nullcontext() if run_grad else torch.no_grad()
         with ctx:
-            out = self.vlm(**inputs, output_hidden_states=True)
+            out = self.vlm(**inputs, output_hidden_states=True, use_cache=False)
 
         cond = out.hidden_states[self.feature_layer].to(torch.float32)
         cond_mask = inputs["attention_mask"].bool()

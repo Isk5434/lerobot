@@ -65,6 +65,18 @@ class Qwen3VLAConfig(PreTrainedConfig):
     # Which VLM hidden states to expose as conditioning. -1 = last layer.
     vlm_feature_layer: int = -1
 
+    # --- LoRA on the backbone (PEFT) ---
+    # When use_lora=True the base Qwen3-VL stays frozen and small low-rank adapters are
+    # added to the targeted attention projections (q_proj/v_proj of the LLM decoder),
+    # trained by the SAME action loss as the head. Recommended workflow: warm-start with a
+    # frozen run (use_lora=False), then resume from that checkpoint with use_lora=True.
+    use_lora: bool = False
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.0
+    lora_target_modules: list[str] = field(default_factory=lambda: ["q_proj", "v_proj"])
+    lora_grad_checkpointing: bool = True  # backprop through the backbone -> save VRAM
+
     # --- Action head (the swappable "hand brain") ---
     head_type: str = "flow"  # "flow" (default) | "act"
     head_hidden_size: int = 1024
